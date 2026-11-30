@@ -35,8 +35,15 @@ def assert_real_local_directory(path: Path) -> None:
         raise PathPolicyError("CONTROLLED_DIRECTORY_REPARSE_POINT")
 
 
+def native_local_path(path: Path) -> Path:
+    """Use the Windows long-path namespace for I/O on absolute drive paths."""
+    if os.name == "nt" and path.is_absolute() and re.fullmatch(r"[A-Za-z]:", path.drive):
+        return Path("\\\\?\\" + str(path))
+    return path
+
+
 def _existing_ancestor_is_reparse_point(path: Path) -> bool:
-    candidate = path
+    candidate = native_local_path(path)
     while True:
         if candidate.exists():
             try:

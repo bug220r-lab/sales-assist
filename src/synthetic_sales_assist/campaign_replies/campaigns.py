@@ -20,8 +20,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from synthetic_sales_assist.campaign_replies.store import Store
+from synthetic_sales_assist.persistence.database import DatabaseBusyError, InterprocessActivityLock
+from synthetic_sales_assist.persistence.paths import validate_local_path
 from synthetic_sales_assist.safety.content import assert_payload_safe
 from synthetic_sales_assist.safety.identity import assert_reserved_identity, assert_synthetic_email
+
+_LOCKED_WORKER_PREFIX = "SYN-RUN-LOCKED-WORKER-"
 
 
 def encoded(value: Any) -> str:
@@ -169,7 +173,9 @@ class CampaignService:
         self.store = store
         self.transport = transport or SimulationTransport()
         require(type(self.transport) is SimulationTransport, "SIMULATION_TRANSPORT_ONLY")
-        self.owner = "SYN-RUN-WORKER-" + uuid.uuid4().hex.upper()
+        self.owner = _LOCKED_WORKER_PREFIX + uuid.uuid4().hex.upper()
+        self._step_lock = InterprocessActivityLock(self.store.path)
+        validate_local_path(self._step_lock.path)
         with store.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS cr_campaigns (campaign_id TEXT PRIMARY KEY, "
                        "manifest TEXT NOT NULL, pilot TEXT NOT NULL, recovery TEXT NOT NULL, "
@@ -315,6 +321,21 @@ class CampaignService:
         return [{key: value for key, value in self.detail(cid).items() if key != "records"}
                 for cid in ids]
 
+    def _writer(self, db: sqlite3.Connection) -> sqlite3.Row:
+        writer = db.execute("SELECT * FROM cr_campaign_writer").fetchone()
+        if not writer["busy"] or not (writer["owner"] or "").startswith(_LOCKED_WORKER_PREFIX):
+            return writer
+        # This write transaction blocks new admissions. A live step keeps the
+        # OS lock through its final commit, including any outstanding transport call.
+        try:
+            with self._step_lock.maintenance():
+                db.execute("UPDATE cr_campaigns SET status='PAUSED' WHERE campaign_id=?",
+                           (writer["campaign_id"],))
+                db.execute("UPDATE cr_campaign_writer SET campaign_id=NULL,owner=NULL,busy=0")
+        except DatabaseBusyError:
+            return writer
+        return db.execute("SELECT * FROM cr_campaign_writer").fetchone()
+
     def launch(self, campaign_id: str) -> dict[str, Any]:
         require(self.transport.ownership_available, "SIMULATED_OWNERSHIP_UNAVAILABLE")
         with self.store.transaction() as db:
@@ -324,7 +345,7 @@ class CampaignService:
                 "AND receipt IS NULL AND hold IS NULL"
             ).fetchone()
             require(unknown is None, "UNEXPLAINED_INTENT_BLOCKS_CAMPAIGN")
-            writer = db.execute("SELECT * FROM cr_campaign_writer").fetchone()
+            writer = self._writer(db)
             require(writer["owner"] in {None, self.owner}
                     and writer["campaign_id"] in {None, campaign_id} and not writer["busy"],
                     "LOCAL_WRITER_OWNERSHIP_UNAVAILABLE")
@@ -340,7 +361,7 @@ class CampaignService:
     def pause(self, campaign_id: str) -> dict[str, Any]:
         with self.store.transaction() as db:
             self._row(db, campaign_id)
-            writer = db.execute("SELECT * FROM cr_campaign_writer").fetchone()
+            writer = self._writer(db)
             busy = writer["campaign_id"] == campaign_id and writer["busy"]
             db.execute("UPDATE cr_campaigns SET status=? WHERE campaign_id=?",
                        ("PAUSE_REQUESTED" if busy else "PAUSED", campaign_id))
@@ -370,6 +391,13 @@ class CampaignService:
 
     def step(self, campaign_id: str) -> dict[str, Any]:
         """At most one simulated POST; durable intent is the no-retry authority."""
+        try:
+            with self._step_lock.maintenance():
+                return self._step(campaign_id)
+        except DatabaseBusyError as exc:
+            raise CampaignError("LOCAL_WORKER_NOT_RUNNING_OR_BUSY") from exc
+
+    def _step(self, campaign_id: str) -> dict[str, Any]:
         require(self.transport.ownership_available and self.transport.authorized
                 and self.transport.rate_budget_available, "SIMULATED_SEND_PREFLIGHT_BLOCKED")
         with self.store.transaction() as db:

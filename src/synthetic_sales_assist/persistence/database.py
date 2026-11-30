@@ -41,7 +41,7 @@ class DatabaseConfigurationError(DatabaseError):
 _ACTIVITY_LOCK_SLOT_COUNT: Final = 256
 
 
-class _InterprocessActivityLock:
+class InterprocessActivityLock:
     """Crash-released shared-operation/exclusive-maintenance filesystem lock.
 
     POSIX supplies shared/exclusive ``flock`` directly. Windows ``msvcrt`` exposes
@@ -55,13 +55,9 @@ class _InterprocessActivityLock:
 
     def _open(self) -> BinaryIO:
         try:
-            handle = self.path.open("a+b", buffering=0)
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() < _ACTIVITY_LOCK_SLOT_COUNT:
-                handle.seek(_ACTIVITY_LOCK_SLOT_COUNT - 1)
-                handle.write(b"\0")
-                handle.flush()
-            return handle
+            # Windows byte-range locks may extend beyond EOF. No data write is
+            # needed; writing into a range another process owns would fail here.
+            return self.path.open("a+b", buffering=0)
         except OSError as exc:
             raise DatabaseConfigurationError("DATABASE_ACTIVITY_LOCK_UNAVAILABLE") from exc
 
@@ -246,7 +242,7 @@ class SQLiteDatabase:
             raise DatabaseConfigurationError("DATABASE_CLOCK_INVALID")
         self.coordinator = _coordinator_for_path(self.path)
         self.activity_lock_path = self.path.with_name(f".{self.path.name}.activity.lock")
-        self._activity_lock = _InterprocessActivityLock(self.path)
+        self._activity_lock = InterprocessActivityLock(self.path)
 
     def _connect(self, *, query_only: bool = False) -> sqlite3.Connection:
         try:
