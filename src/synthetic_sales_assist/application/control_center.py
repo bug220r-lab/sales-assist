@@ -2768,7 +2768,7 @@ class ControlCenterApplication:
             rows = connection.execute(
                 "SELECT backup_id, completed_at, schema_version, backup_sha256, "
                 "status, quick_check, foreign_key_check FROM backup_receipts "
-                "ORDER BY COALESCE(completed_at, created_at) DESC, backup_id DESC LIMIT ?",
+                "ORDER BY rtrim(COALESCE(completed_at, created_at), 'Z') DESC, backup_id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return tuple(
@@ -2785,7 +2785,7 @@ class ControlCenterApplication:
         )
 
     def latest_verified_backup(self) -> BackupSummary | None:
-        """Return only the newest receipt that proves a completed verified backup."""
+        """Select the newest verified receipt. Strip the UTC suffix so fractions sort by value."""
 
         with self.database.read() as connection:
             row = connection.execute(
@@ -2794,7 +2794,7 @@ class ControlCenterApplication:
                 "WHERE status='COMPLETED' AND completed_at IS NOT NULL "
                 "AND backup_sha256 IS NOT NULL AND quick_check='ok' "
                 "AND foreign_key_check='ok' "
-                "ORDER BY completed_at DESC, backup_id DESC LIMIT 1"
+                "ORDER BY rtrim(completed_at, 'Z') DESC, backup_id DESC LIMIT 1"
             ).fetchone()
         if row is None:
             return None
@@ -2816,7 +2816,7 @@ class ControlCenterApplication:
                 "SELECT restore_id, completed_at, backup_sha256, "
                 "pre_restore_backup_id, schema_version, status, error_code "
                 "FROM restore_receipts "
-                "ORDER BY COALESCE(completed_at, started_at) DESC, restore_id DESC "
+                "ORDER BY rtrim(COALESCE(completed_at, started_at), 'Z') DESC, restore_id DESC "
                 "LIMIT ?",
                 (limit,),
             ).fetchall()

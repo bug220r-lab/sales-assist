@@ -109,6 +109,30 @@ class Milestone4BackupRestoreTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length paths")
+    def test_restore_with_deep_backup_directory(self) -> None:
+        import shutil
+
+        database = SQLiteDatabase(self.root / "active.sqlite3")
+        database.initialize()
+        _record(database, "BEFORE")
+        directory = self.root / "backup-tree"
+        while len(str(directory)) < 300:
+            directory /= "synthetic-backup-folder"
+        namespace = "\\\\?\\"
+        physical = Path(namespace + str(directory))
+        physical.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, Path(namespace + str(self.root / "backup-tree")))
+
+        backup = directory / "capture.sqlite3"
+        receipt = create_backup(database, backup)
+        self.assertEqual(verify_backup(backup), receipt)
+        _record(database, "AFTER")
+        restored = restore_backup(database, backup, backups_directory=directory, confirmed=True)
+        self.assertEqual(restored.backup, receipt)
+        with database.read() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM processing_telemetry").fetchone()[0], 1)
+
     def test_online_backup_and_exact_restore_preserve_active_validity(self) -> None:
         database = SQLiteDatabase(self.root / "data" / "active.sqlite3")
         database.initialize()

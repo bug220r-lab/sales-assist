@@ -23,7 +23,7 @@ from synthetic_sales_assist import __version__
 from synthetic_sales_assist.domain.canonical import canonical_json_bytes
 from synthetic_sales_assist.domain.timestamps import CanonicalTimestamp
 from synthetic_sales_assist.persistence.migrations import discover_migrations
-from synthetic_sales_assist.persistence.paths import PathPolicyError, validate_local_path
+from synthetic_sales_assist.persistence.paths import PathPolicyError, native_local_path, validate_local_path
 
 
 BACKUP_RECEIPT_VERSION: Final = "synthetic-sales-assist-backup-receipt/v1"
@@ -242,7 +242,7 @@ def _is_reparse(path: Path) -> bool:
 
 
 def _has_reparse_ancestor(path: Path) -> bool:
-    candidate = path
+    candidate = native_local_path(path)
     while True:
         if candidate.exists() and _is_reparse(candidate):
             return True
@@ -317,14 +317,15 @@ def resolve_backup_path(
         raise BackupError("BACKUP_PATH_PROTECTED")
     if not _drive_is_local(resolved):
         raise BackupError("BACKUP_PATH_NOT_LOCAL")
-    existing = resolved
+    physical = native_local_path(resolved)
+    existing = physical
     while not existing.exists() and existing != existing.parent:
         existing = existing.parent
     if _is_reparse(existing):
         raise BackupError("BACKUP_PATH_REPARSE_POINT")
-    if resolved.exists() and (_is_reparse(resolved) or not resolved.is_file()):
+    if physical.exists() and (_is_reparse(physical) or not physical.is_file()):
         raise BackupError("BACKUP_PATH_INVALID")
-    parent = resolved.parent
+    parent = physical.parent
     if not parent.exists():
         if not for_write or not create_parent:
             raise BackupError("BACKUP_PARENT_MISSING")
@@ -336,7 +337,7 @@ def resolve_backup_path(
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with native_local_path(path).open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -345,7 +346,7 @@ def _sha256(path: Path) -> str:
 def _connect(path: Path) -> sqlite3.Connection:
     connection: sqlite3.Connection | None = None
     try:
-        connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+        connection = sqlite3.connect(native_local_path(path), timeout=5.0, isolation_level=None)
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
@@ -606,6 +607,7 @@ def _create_backup_locked(
     overwrite: bool,
     fault_injector: FaultInjector | None,
 ) -> BackupReceipt:
+    destination = native_local_path(destination)
     sidecar = receipt_path(destination)
     if destination.exists() != sidecar.exists():
         raise BackupError("BACKUP_PAIR_INVALID")
@@ -740,12 +742,12 @@ def create_backup(
         raise BackupError("BACKUP_PATH_INVALID")
     if (
         _SAFE_BACKUP_NAME.fullmatch(destination.name) is None
-        or not destination.parent.is_dir()
+        or not native_local_path(destination.parent).is_dir()
         or _has_reparse_ancestor(destination)
         or destination.resolve(strict=False) == database.path.resolve(strict=False)
     ):
         raise BackupError("BACKUP_PATH_INVALID")
-    if not database.path.is_file():
+    if not native_local_path(database.path).is_file():
         raise BackupError("ACTIVE_DATABASE_MISSING")
     with database.snapshot():
         return _create_backup_locked(
@@ -758,7 +760,7 @@ def create_backup(
 
 
 def read_backup_receipt(path: Path) -> BackupReceipt:
-    sidecar = receipt_path(path)
+    sidecar = native_local_path(receipt_path(path))
     if not sidecar.is_file() or _is_reparse(sidecar):
         raise BackupError("BACKUP_RECEIPT_MISSING")
     try:
@@ -778,7 +780,7 @@ def verify_backup(
         safe_path = validate_local_path(path)
     except PathPolicyError:
         raise BackupError("BACKUP_FILE_INVALID") from None
-    if safe_path != path.resolve(strict=False) or not path.is_file() or _is_reparse(path):
+    if safe_path != path.resolve(strict=False) or not native_local_path(path).is_file() or _is_reparse(native_local_path(path)):
         raise BackupError("BACKUP_FILE_INVALID")
     receipt = read_backup_receipt(path)
     if _sha256(path) != receipt.backup_sha256:
@@ -833,15 +835,15 @@ def purge_expired_backup(
         safe_path = validate_local_path(path)
     except PathPolicyError:
         raise BackupError("BACKUP_FILE_INVALID") from None
+    if safe_path != path.resolve(strict=False):
+        raise BackupError("BACKUP_PAIR_INVALID")
+    path = native_local_path(safe_path)
     sidecar = receipt_path(path)
     backup_exists = path.exists()
     sidecar_exists = sidecar.exists()
     if not backup_exists and not sidecar_exists:
         return False
-    if (
-        safe_path != path.resolve(strict=False)
-        or _SAFE_BACKUP_NAME.fullmatch(path.name) is None
-    ):
+    if _SAFE_BACKUP_NAME.fullmatch(path.name) is None:
         raise BackupError("BACKUP_PAIR_INVALID")
     if not sidecar_exists or not sidecar.is_file() or _is_reparse(sidecar):
         raise BackupError("BACKUP_PAIR_INVALID")
@@ -901,25 +903,25 @@ def purge_expired_backups(
         raise BackupError("BACKUP_DIRECTORY_INVALID") from None
     if (
         safe_directory != backups_directory.resolve(strict=False)
-        or not backups_directory.is_dir()
-        or _is_reparse(backups_directory)
+        or not native_local_path(backups_directory).is_dir()
+        or _is_reparse(native_local_path(backups_directory))
     ):
         raise BackupError("BACKUP_DIRECTORY_INVALID")
     try:
-        _scavenge_generated_backup_artifacts(backups_directory)
+        _scavenge_generated_backup_artifacts(native_local_path(backups_directory))
     except OSError as exc:
         raise BackupError("BACKUP_PURGE_FAILED") from exc
     candidate_set: set[Path] = set()
-    for item in backups_directory.iterdir():
+    for item in native_local_path(backups_directory).iterdir():
         if not item.is_file():
             continue
         if _SAFE_BACKUP_NAME.fullmatch(item.name) is not None:
-            candidate_set.add(item)
+            candidate_set.add(backups_directory / item.name)
             continue
         if item.name.endswith(".receipt.json"):
             backup_name = item.name.removesuffix(".receipt.json")
             if _SAFE_BACKUP_NAME.fullmatch(backup_name) is not None:
-                candidate_set.add(item.with_name(backup_name))
+                candidate_set.add(backups_directory / backup_name)
     candidates = tuple(sorted(candidate_set, key=lambda item: item.name))
     purged = sum(
         purge_expired_backup(
@@ -985,15 +987,16 @@ def restore_backup(
         or not isinstance(backups_directory, Path)
         or safe_source != source_backup.resolve(strict=False)
         or safe_backups != backups_directory.resolve(strict=False)
-        or not backups_directory.is_dir()
+        or not native_local_path(backups_directory).is_dir()
         or _has_reparse_ancestor(source_backup)
         or _has_reparse_ancestor(backups_directory)
     ):
         raise BackupError("RESTORE_PATH_INVALID")
     receipt = verify_backup(source_backup, clock=clock)
     restore_id = f"SYN-EVIDENCE-RESTORE-{uuid.uuid4().hex.upper()}"
-    temporary = database.path.with_name(f".{database.path.name}.{restore_id}.restore.tmp")
-    rollback_temporary = database.path.with_name(
+    active_path = native_local_path(database.path)
+    temporary = active_path.with_name(f".{active_path.name}.{restore_id}.restore.tmp")
+    rollback_temporary = active_path.with_name(
         f".{database.path.name}.{restore_id}.rollback.tmp"
     )
     pre_restore_path = _automatic_backup_path(backups_directory)
@@ -1100,8 +1103,8 @@ def restore_backup(
             _inject(fault_injector, "before_restore_swap")
             for suffix in ("-wal", "-shm"):
                 with suppress(FileNotFoundError):
-                    database.path.with_name(database.path.name + suffix).unlink()
-            _atomic_replace(temporary, database.path)
+                    active_path.with_name(active_path.name + suffix).unlink()
+            _atomic_replace(temporary, active_path)
             restore_swapped = True
             _inject(fault_injector, "after_restore_swap")
             active = _connect(database.path)
@@ -1128,8 +1131,8 @@ def restore_backup(
                 try:
                     for suffix in ("-wal", "-shm"):
                         with suppress(FileNotFoundError):
-                            database.path.with_name(database.path.name + suffix).unlink()
-                    _atomic_replace(rollback_temporary, database.path)
+                            active_path.with_name(active_path.name + suffix).unlink()
+                    _atomic_replace(rollback_temporary, active_path)
                     rollback_staged = False
                     restore_swapped = False
                     rollback = _connect(database.path)

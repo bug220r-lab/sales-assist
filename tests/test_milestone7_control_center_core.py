@@ -1245,6 +1245,25 @@ class ControlCenterCoreTests(unittest.TestCase):
         )
         self.assertGreater(reconciliation.doi_history_events, metrics.active_doi_cases)
 
+    def test_backup_status_sorts_subseconds_chronologically(self) -> None:
+        from synthetic_sales_assist.cli.commands import _last_receipt
+        from synthetic_sales_assist.persistence.backup import create_backup
+
+        backups = Path(self.temporary.name) / "subsecond-backups"
+        backups.mkdir()
+        expected = []
+        for microsecond in (110000, 0, 100000):
+            receipt = create_backup(
+                self.database, backups / f"receipt-{microsecond}.sqlite3",
+                clock=lambda us=microsecond: NOW.replace(microsecond=us),
+            )
+            expected.append(receipt.backup_id)
+        chronological = [expected[0], expected[2], expected[1]]
+        self.assertEqual(self.application.latest_verified_backup().backup_id, chronological[0])
+        self.assertEqual([row.backup_id for row in self.application.backup_receipts()], chronological)
+        with self.database.read() as connection:
+            self.assertEqual(_last_receipt(connection, "backup_receipts", "backup_id")["id"], chronological[0])
+
     def test_system_and_telemetry_operational_metadata_is_closed_and_truthful(self) -> None:
         self._populate()
         self._insert_operational_receipts_and_error()

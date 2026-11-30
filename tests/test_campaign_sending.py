@@ -2,7 +2,10 @@
 from __future__ import annotations
 import copy
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from synthetic_sales_assist.campaign_replies.campaign_fixtures import demo_manifest
@@ -151,6 +154,39 @@ class CampaignSendingTests(unittest.TestCase):
     def fresh_service(self):
         self.counter += 1
         return CampaignService(Store(self.tmp_path / (str(self.counter) + '.sqlite')))
+
+    def test_dead_worker_releases_admission_but_preserves_unresolved_intent(self):
+        program = """
+import os, sys
+from pathlib import Path
+from synthetic_sales_assist.campaign_replies.campaigns import CampaignService
+from synthetic_sales_assist.campaign_replies.store import Store
+worker = CampaignService(Store(Path(sys.argv[1])))
+setattr(worker.transport, sys.argv[3], lambda: os._exit(29))
+worker.launch(sys.argv[2])
+worker.step(sys.argv[2])
+"""
+        for stage in ("on_history", "on_create"):
+            with self.subTest(stage=stage):
+                service = self.fresh_service()
+                campaign, _ = prepare(service)
+                process = subprocess.run(
+                    [sys.executable, "-c", program, str(service.store.path), campaign, stage],
+                    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+                    timeout=20, check=False,
+                )
+                self.assertEqual(process.returncode, 29)
+                reopened = CampaignService(Store(service.store.path))
+                self.assertEqual(reopened.pause(campaign)["status"], "PAUSED")
+                if stage == "on_create":
+                    with self.assertRaisesRegex(CampaignError, "UNEXPLAINED_INTENT"):
+                        reopened.resume(campaign)
+                    self.assertEqual(reopened.detail(campaign)["counts"]["unknown"], 1)
+                    self.assertEqual(len(reopened.transport.posts), 0)
+                else:
+                    reopened.resume(campaign)
+                    self.assertEqual(reopened.step(campaign)["counts"]["accepted"], 1)
+                    self.assertEqual(len(reopened.transport.posts), 1)
 
     def test_prepare_immutable_sort_original_rank_exclusions_and_exact_preview(self):
         service = self.fresh_service()
