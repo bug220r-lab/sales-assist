@@ -212,7 +212,7 @@ def _last_receipt(
 ) -> dict[str, object] | None:
     row = connection.execute(
         f"SELECT {id_column}, completed_at, status, error_code FROM {table} "
-        "ORDER BY COALESCE(completed_at, '') DESC, rowid DESC LIMIT 1"
+        "ORDER BY rtrim(COALESCE(completed_at, ''), 'Z') DESC, rowid DESC LIMIT 1"
     ).fetchone()
     if row is None:
         return None
